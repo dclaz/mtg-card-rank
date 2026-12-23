@@ -21,6 +21,7 @@ from . import (
     MIN_START_DATE,
     MIN_START_TS,
     PROCESSED_DIR,
+    SCROLLRACK_ERA_START_DATE,
     TOURNAMENTS_DIR,
     WINDOWS_PATH,
     date_to_utc_ts,
@@ -641,6 +642,62 @@ def cmd_build_dataset(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# recreate (one-command resumable pipeline)
+# ---------------------------------------------------------------------------
+
+
+def cmd_recreate(args: argparse.Namespace) -> int:
+    """One-command resumable rebuild: sync-scryfall -> discover -> hydrate -> build.
+
+    Uses the same historical discovery scheme as the committed results:
+    91-day windows for the pre-Scrollrack era and 14-day windows thereafter.
+    Every phase is checkpointed/idempotent, so an interrupted or repeated run
+    resumes with no lost work and zero re-fetches for already cached TIDs.
+    """
+    start_d = _parse_iso_date(args.start_date)
+    end_d = _parse_iso_date(args.end_date)
+    if start_d < MIN_START_DATE:
+        raise SystemExit(f"--start-date must be >= {MIN_START_DATE.isoformat()}")
+    if end_d < start_d:
+        raise SystemExit("--end-date must be >= --start-date")
+
+    log.info("recreate [1/4]: sync Scryfall oracle cards")
+    rc = cmd_sync_scryfall(argparse.Namespace(force=False))
+    if rc:
+        return rc
+
+    log.info("recreate [2/4]: discover tournaments")
+    if start_d < SCROLLRACK_ERA_START_DATE:
+        pre_end = min(end_d, SCROLLRACK_ERA_START_DATE - timedelta(days=1))
+        rc = cmd_discover(argparse.Namespace(
+            start_date=start_d.isoformat(),
+            end_date=pre_end.isoformat(),
+            min_players=args.min_players,
+            window_days=91,
+        ))
+        if rc:
+            return rc
+    if end_d >= SCROLLRACK_ERA_START_DATE:
+        post_start = max(start_d, SCROLLRACK_ERA_START_DATE)
+        rc = cmd_discover(argparse.Namespace(
+            start_date=post_start.isoformat(),
+            end_date=end_d.isoformat(),
+            min_players=args.min_players,
+            window_days=14,
+        ))
+        if rc:
+            return rc
+
+    log.info("recreate [3/4]: hydrate missing tournament payloads")
+    rc = cmd_hydrate(argparse.Namespace(via=args.via, batch_size=args.batch_size, limit=None))
+    if rc:
+        return rc
+
+    log.info("recreate [4/4]: build normalized Parquet dataset")
+    return cmd_build_dataset(argparse.Namespace(max_files=None, no_assert=False))
+
+
+# ---------------------------------------------------------------------------
 # status (convenience)
 # ---------------------------------------------------------------------------
 
@@ -700,6 +757,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-files", type=int, default=None)
     p.add_argument("--no-assert", action="store_true")
     p.set_defaults(func=cmd_build_dataset)
+
+    p = sub.add_parser("recreate", help="One-command resumable full rebuild (scryfall -> discover -> hydrate -> build)")
+    p.add_argument("--start-date", default=MIN_START_DATE.isoformat())
+    p.add_argument("--end-date", default=datetime.now(timezone.utc).date().isoformat())
+    p.add_argument("--min-players", type=int, default=16)
+    p.add_argument("--batch-size", type=int, default=100)
+    p.add_argument("--via", choices=["auto", "post", "get"], default="auto")
+    p.set_defaults(func=cmd_recreate)
 
     p = sub.add_parser("status", help="Show ingestion progress")
     p.set_defaults(func=cmd_status)
