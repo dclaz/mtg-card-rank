@@ -225,3 +225,6 @@ __marimo__/
 # Generated ingestion data and logs
 data/
 logs/
+
+# Portable local data archives
+archive/

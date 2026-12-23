@@ -71,6 +71,13 @@ The pipeline was built and verified against the live TopDeck.gg v2 API and Scryf
 - Unified 4p Swiss non-ambiguous pod outcomes (n=257,667): Seat 1 **23.93%**, Seat 2 **20.32%**, Seat 3 **17.44%**, Seat 4 **14.89%**, Draw **23.42%**; sum = 1.0000.
 - Re-running `hydrate` after the pre-era backfill makes **0 HTTP calls** (all 11,378 cached).
 
+### External Decklist Backfill Snapshot (2026-12-23, in progress)
+
+- Portable resumable archive: `archive/mtg-card-rank-resume-20261223.tar.gz` (sha256 in `.sha256`), containing TopDeck raw cache, Scryfall cache, compact decklist cache+index, processed tables, Stage 0 artifacts, and `RESUME.md`. See `RESUME.md` / `README.md` for restore and continue commands.
+- `fetch-decklists` paused after visiting 16,400 / 56,758 eligible pre-Scrollrack 4p pods: **30,904 compact cache records** (27,291 Moxfield ok, 125 Archidekt ok, 3,424 not_found, 64 empty/other). Re-running `fetch-decklists --concurrency 12 --rate 10` skips all cached outcomes and resumes remaining ~14.5k URLs. Sustained Moxfield limit observed ~8–10 req/s (429s back off and do not lose work).
+- `build-dataset` with the snapshot: 40,478 `external_url` entries -> 24,089 valid 100-card decks; `all_4_decks_valid` pods 109,951 (up from 100,285); valid entries 142,208; deck_cards rows 11,710,049; unresolved cards 2 (Alchemy `A-Teferi, Time Raveler`, `A-The One Ring`); resolution 99.99995%.
+- Stage 0 after rebuild: 109,005 model pods (86,419 train / 22,586 val), 4p pre-Scrollrack pods included only when all four external decklists resolve valid.
+
 ---
 
 ## 2. Critical TopDeck.gg API v2 Contract & Quirks
