@@ -5,10 +5,12 @@ description = "Resumable TopDeck.gg v2 EDH tournament ingestion pipeline"
 requires-python = ">=3.14"
 dependencies = [
     "httpx>=0.28.0",
+    "numpy>=2.5.5",
     "polars>=1.30.0",
     "pyarrow>=18.0.0",
     "python-dotenv>=1.0.1",
     "tenacity>=9.0.0",
+    "torch>=2.16.0",
 ]
 
 [tool.uv]

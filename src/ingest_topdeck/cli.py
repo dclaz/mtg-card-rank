@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import gzip
 import json
 import logging
@@ -628,6 +629,11 @@ def cmd_build_dataset(args: argparse.Namespace) -> int:
         failures.append(
             f"deckObj resolution rate {res.get('deck_obj_resolution_rate', 0.0):.4%} must be > 99.5%"
         )
+    ext_total = int(res.get("external_url_resolved_occurrences", 0)) + int(res.get("external_url_unresolved_occurrences", 0))
+    if ext_total > 0 and float(res.get("external_url_resolution_rate", 0.0)) <= 0.995:
+        failures.append(
+            f"external_url resolution rate {res.get('external_url_resolution_rate', 0.0):.4%} must be > 99.5%"
+        )
     if failures and not args.no_assert:
         log.error("SANITY REPORT FAILED:")
         for f in failures:
@@ -638,6 +644,47 @@ def cmd_build_dataset(args: argparse.Namespace) -> int:
     else:
         log.info("Sanity report passed: %d valid 4p Swiss pods, deckObj resolution %.4f%%",
                  n_pods, 100.0 * float(res.get("deck_obj_resolution_rate", 0.0)))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# fetch-decklists (external pre-Scrollrack Moxfield/Archidekt decklists)
+# ---------------------------------------------------------------------------
+
+
+def cmd_fetch_decklists(args: argparse.Namespace) -> int:
+    from .decklists import (
+        build_decklist_index,
+        build_fetch_jobs_from_processed,
+        fetch_pod_decklists,
+    )
+    if not (PROCESSED_DIR / "entries.parquet").exists():
+        log.error("Processed tables missing; run `build-dataset` first so entries/pods exist")
+        return 1
+    jobs, meta = build_fetch_jobs_from_processed(
+        processed_dir=PROCESSED_DIR,
+        pre_scrollrack_only=not bool(getattr(args, "all_eras", False)),
+    )
+    log.info("Decklist fetch jobs: %s", meta)
+    stats = asyncio.run(fetch_pod_decklists(
+        jobs,
+        concurrency=int(args.concurrency),
+        max_rate=float(getattr(args, "rate", 10.0)),
+        limit_pods=getattr(args, "limit", None),
+    ))
+    idx = build_decklist_index()
+    status_counts = {}
+    if idx.height:
+        for r in idx.group_by("status").agg(pl.len().alias("n")).iter_rows(named=True):
+            status_counts[str(r["status"])] = int(r["n"])
+    result = {
+        "job_meta": meta,
+        "fetch_stats": stats,
+        "index_rows": int(idx.height),
+        "index_status_counts": status_counts,
+        "index_path": str(__import__("src.ingest_topdeck.decklists", fromlist=["DECKLIST_INDEX_PATH"]).DECKLIST_INDEX_PATH),
+    }
+    print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
 
@@ -661,12 +708,12 @@ def cmd_recreate(args: argparse.Namespace) -> int:
     if end_d < start_d:
         raise SystemExit("--end-date must be >= --start-date")
 
-    log.info("recreate [1/4]: sync Scryfall oracle cards")
+    log.info("recreate [1/6]: sync Scryfall oracle cards")
     rc = cmd_sync_scryfall(argparse.Namespace(force=False))
     if rc:
         return rc
 
-    log.info("recreate [2/4]: discover tournaments")
+    log.info("recreate [2/6]: discover tournaments")
     if start_d < SCROLLRACK_ERA_START_DATE:
         pre_end = min(end_d, SCROLLRACK_ERA_START_DATE - timedelta(days=1))
         rc = cmd_discover(argparse.Namespace(
@@ -688,12 +735,29 @@ def cmd_recreate(args: argparse.Namespace) -> int:
         if rc:
             return rc
 
-    log.info("recreate [3/4]: hydrate missing tournament payloads")
+    log.info("recreate [3/6]: hydrate missing tournament payloads")
     rc = cmd_hydrate(argparse.Namespace(via=args.via, batch_size=args.batch_size, limit=None))
     if rc:
         return rc
 
-    log.info("recreate [4/4]: build normalized Parquet dataset")
+    # fetch-decklists needs processed entries/pods; build a preliminary dataset if absent.
+    if not all((PROCESSED_DIR / f"{n}.parquet").exists() for n in ("entries", "pods", "pod_seats", "tournaments")):
+        log.info("recreate [4/6]: preliminary build to enumerate external decklist URLs")
+        rc = cmd_build_dataset(argparse.Namespace(max_files=None, no_assert=True))
+        if rc:
+            return rc
+    else:
+        log.info("recreate [4/6]: processed tables already present; skipping preliminary build")
+
+    log.info("recreate [5/6]: fetch/cache external pre-Scrollrack decklists (Moxfield/Archidekt)")
+    rc = cmd_fetch_decklists(argparse.Namespace(
+        concurrency=getattr(args, "decklist_concurrency", 12),
+        rate=getattr(args, "decklist_rate", 10.0), limit=None, all_eras=False
+    ))
+    if rc:
+        return rc
+
+    log.info("recreate [6/6]: build final normalized Parquet dataset")
     return cmd_build_dataset(argparse.Namespace(max_files=None, no_assert=False))
 
 
@@ -758,12 +822,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-assert", action="store_true")
     p.set_defaults(func=cmd_build_dataset)
 
-    p = sub.add_parser("recreate", help="One-command resumable full rebuild (scryfall -> discover -> hydrate -> build)")
+    p = sub.add_parser("fetch-decklists", help="Fetch/cache external Moxfield/Archidekt decklists for pre-Scrollrack pods")
+    p.add_argument("--concurrency", type=int, default=12)
+    p.add_argument("--rate", type=float, default=10.0, help="global max requests/second pacing")
+    p.add_argument("--limit", type=int, default=None, help="limit number of pods processed this run")
+    p.add_argument("--all-eras", action="store_true", help="include post-Scrollrack entries too (default: pre-Scrollrack only)")
+    p.set_defaults(func=cmd_fetch_decklists)
+
+    p = sub.add_parser("recreate", help="One-command resumable full rebuild (scryfall -> discover -> hydrate -> build -> decklists -> final build)")
     p.add_argument("--start-date", default=MIN_START_DATE.isoformat())
     p.add_argument("--end-date", default=datetime.now(timezone.utc).date().isoformat())
     p.add_argument("--min-players", type=int, default=16)
     p.add_argument("--batch-size", type=int, default=100)
     p.add_argument("--via", choices=["auto", "post", "get"], default="auto")
+    p.add_argument("--decklist-concurrency", type=int, default=12)
+    p.add_argument("--decklist-rate", type=float, default=10.0)
     p.set_defaults(func=cmd_recreate)
 
     p = sub.add_parser("status", help="Show ingestion progress")

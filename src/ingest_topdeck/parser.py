@@ -440,6 +440,7 @@ def parse_tournament(
     *,
     manifest_hint: dict[str, Any] | None = None,
     deck_cards_registry: dict[str, list[tuple[str, str, str, int, int]]] | None = None,
+    external_deck_index: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> ParsedTournament:
     meta = _extract_tournament_meta(raw, manifest_hint)
     tid = meta["tid"]
@@ -522,6 +523,8 @@ def parse_tournament(
         "deck_sources": defaultdict(int),
         "deck_obj_resolved_occurrences": 0,
         "deck_obj_unresolved_occurrences": 0,
+        "external_url_resolved_occurrences": 0,
+        "external_url_unresolved_occurrences": 0,
         "all_resolved_occurrences": 0,
         "all_unresolved_occurrences": 0,
         "table_count": 0,
@@ -544,6 +547,19 @@ def parse_tournament(
         if not deck_obj and not decklist and pid in table_decks_by_pilot:
             deck_obj, decklist = table_decks_by_pilot[pid]
         extracted = extract_deck(deck_obj, decklist)
+        # External provider cache (pre-Scrollrack Moxfield/Archidekt URLs).
+        if extracted.source == "unresolved_or_url" and extracted.url and external_deck_index:
+            from .decklists import parse_provider_url
+            ref = parse_provider_url(extracted.url)
+            rec = external_deck_index.get(ref) if ref else None
+            if rec and rec.get("status") == "ok":
+                ext_cards: list[RawDeckCard] = []
+                for c in rec.get("commanders") or []:
+                    ext_cards.append(RawDeckCard("commander", int(c.get("qty", 1)), str(c.get("name", ""))))
+                for c in rec.get("mainboard") or []:
+                    ext_cards.append(RawDeckCard("mainboard", int(c.get("qty", 1)), str(c.get("name", ""))))
+                if ext_cards:
+                    extracted = ExtractedDeck(source="external_url", url=extracted.url, cards=ext_cards)
         stats["deck_sources"][extracted.source] += 1
 
         # Resolve cards.
@@ -565,6 +581,9 @@ def parse_tournament(
         if source == "deck_obj":
             stats["deck_obj_resolved_occurrences"] += n_res
             stats["deck_obj_unresolved_occurrences"] += n_unres
+        if source == "external_url":
+            stats["external_url_resolved_occurrences"] += n_res
+            stats["external_url_unresolved_occurrences"] += n_unres
 
         commander_cards = [c for c in resolved_cards if c[1] == "commander"]
         mainboard_cards = [c for c in resolved_cards if c[1] == "mainboard"]
@@ -597,7 +616,7 @@ def parse_tournament(
                 agg_mainboard[info.oracle_id] += qty
 
         deck_hash: str | None = None
-        if source in {"deck_obj", "tilde_text"} and all_resolved and commander_pair_id:
+        if source in {"deck_obj", "tilde_text", "external_url"} and all_resolved and commander_pair_id:
             h = hashlib.sha256()
             h.update(commander_pair_id.encode("utf-8"))
             for oid in sorted(agg_mainboard):
@@ -606,7 +625,7 @@ def parse_tournament(
 
         # Validation.
         is_valid = False
-        if source in {"deck_obj", "tilde_text"} and all_resolved and commander_pair_id:
+        if source in {"deck_obj", "tilde_text", "external_url"} and all_resolved and commander_pair_id:
             checks = [
                 commander_qty in (1, 2),
                 total_cards == 100,
@@ -908,6 +927,14 @@ def build_dataset(
     if resolver is None:
         resolver = load_resolver()
     manifest_hints = _load_manifest_hints()
+    try:
+        from .decklists import load_external_deck_index
+        external_deck_index = load_external_deck_index(rebuild_if_missing=True)
+    except Exception as exc:
+        log.warning("Could not load external decklist index: %s", exc)
+        external_deck_index = {}
+    if external_deck_index:
+        log.info("Loaded %d external decklist cache entries", len(external_deck_index))
 
     files = sorted(tdir.glob("*.json.gz"))
     if max_files is not None:
@@ -924,6 +951,8 @@ def build_dataset(
     tot = {
         "deck_obj_resolved_occurrences": 0,
         "deck_obj_unresolved_occurrences": 0,
+        "external_url_resolved_occurrences": 0,
+        "external_url_unresolved_occurrences": 0,
         "all_resolved_occurrences": 0,
         "all_unresolved_occurrences": 0,
         "table_count": 0,
@@ -943,6 +972,7 @@ def build_dataset(
                 resolver,
                 manifest_hint=manifest_hints.get(path.name.removesuffix(".json.gz")),
                 deck_cards_registry=deck_cards_registry,
+                external_deck_index=external_deck_index,
             )
         except Exception as exc:  # Keep building; report failures.
             log.warning("Failed to parse %s: %s: %s", path.name, type(exc).__name__, exc)
@@ -1011,8 +1041,12 @@ def build_dataset(
         }
 
     deck_obj_total = tot["deck_obj_resolved_occurrences"] + tot["deck_obj_unresolved_occurrences"]
+    external_total = tot["external_url_resolved_occurrences"] + tot["external_url_unresolved_occurrences"]
     all_total = tot["all_resolved_occurrences"] + tot["all_unresolved_occurrences"]
     resolution = {
+        "external_url_resolved_occurrences": tot["external_url_resolved_occurrences"],
+        "external_url_unresolved_occurrences": tot["external_url_unresolved_occurrences"],
+        "external_url_resolution_rate": (tot["external_url_resolved_occurrences"] / external_total) if external_total else 0.0,
         "deck_obj_resolved_occurrences": tot["deck_obj_resolved_occurrences"],
         "deck_obj_unresolved_occurrences": tot["deck_obj_unresolved_occurrences"],
         "deck_obj_resolution_rate": (tot["deck_obj_resolved_occurrences"] / deck_obj_total) if deck_obj_total else 0.0,
@@ -1036,6 +1070,7 @@ def build_dataset(
         "entries": len(entry_rows),
         "valid_entries": int(entries_df["is_valid_100_singleton"].sum()) if entries_df.height else 0,
         "unique_deck_hashes": entries_df.filter(pl.col("deck_hash").is_not_null())["deck_hash"].n_unique() if entries_df.height else 0,
+        "external_url_valid_entries": int(entries_df.filter((pl.col("deck_source") == "external_url") & pl.col("is_valid_100_singleton")).height) if entries_df.height else 0,
         "deck_cards_rows": n_deck_cards_rows,
         "pods": len(pod_rows),
         "valid_4p_pods": int(pods_df["is_valid_4p_pod"].sum()) if pods_df.height else 0,
